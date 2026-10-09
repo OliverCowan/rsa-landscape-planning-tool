@@ -7,8 +7,8 @@
 #   Interactive front end to the three-zone prioritisation solved offline in
 #   scripts/solve/07_prioritizr_solve.R. Users choose a scope (national, a
 #   province, or an uploaded area of interest), set area targets, the BLM and
-#   which existing areas to lock, optionally reweight the three zones or the
-#   individual input layers, and solve with prioritizr + Gurobi. With default
+#   which existing areas to lock, optionally reweight the individual input
+#   layers, and solve with prioritizr + Gurobi. With default
 #   settings the app builds the same problem as 07: same costs, locks,
 #   boundary matrix and solver settings.
 #
@@ -18,9 +18,9 @@
 #   Custom layer weights rebuild each zone cost as the plain weighted mean of
 #   the per-layer columns ({layer_id}_{zone}), so default weights reproduce
 #   the default costs (see validate_province() in prepare_v2_planning_units.R).
-#   Zone weights multiply each zone's cost by (weight / mean of the three
-#   weights), so equal weights leave costs unchanged and the overall cost
-#   level, and hence the BLM calibration in 08, is preserved.
+#   There is no zone-level weighting: with fixed area targets it only affects
+#   contested planning units and changes the effective BLM strength, so it
+#   was removed in v5.
 #
 # LOCKED PLANNING UNITS:
 #   Lock flags from 06b are combined into a single three-column matrix and
@@ -42,12 +42,75 @@
 #
 # REQUIREMENTS:
 #   Gurobi with a valid licence and the gurobi R package (see main README).
-#   prioritizr 8.0.3 (pinned, see main README). R packages: shiny,
+#   prioritizr >= 9.0.1 (see main README); shiny >= 1.8.1 (ExtendedTask) and
+#   mirai for background solves. R packages: shiny,
 #   shinydashboard, shinyjs, shinycssloaders, leaflet, sf, dplyr, DT, zip,
 #   here. Paths resolve from the project root via here::here(), so the root
 #   must be detectable when deployed (the repo's .here file does this).
 #
 # CHANGE LOG:
+#   v5 (2026-09):
+#     - prioritizr 9: the planning unit table gets an 'id' column (row
+#       order, aligned with the boundary matrix; pu_id kept for outputs), and
+#       solve() uses force = TRUE because prioritizr 9's presolve check fails
+#       on a single-feature problem. Here that is by design: one area feature
+#       per zone, with biodiversity entering through the costs.
+#     - Removed the Basic Cost Weighting (zone weight) sliders. Default and
+#       custom layer-weight solves are unchanged.
+#     - Street basemap switched from CartoDB.Positron (now needs a CARTO API
+#       key) to Esri.WorldGrayCanvas.
+#     - Agriculture lock overlay now clipped to the scope / AOI (bbox crop
+#       followed by an intersects filter); previously the bbox crop alone
+#       showed agricultural PUs in neighbouring provinces.
+#     - Solves run in background processes (shiny ExtendedTask + mirai
+#       daemons), so one user's solve no longer freezes the app for others.
+#       MAX_CONCURRENT_SOLVES caps simultaneous solves (default 1; extra
+#       requests queue); Gurobi threads per solve = (cores - 1) /
+#       MAX_CONCURRENT_SOLVES.
+#     - Custom layer weights rebuild only the zone(s) whose weights changed;
+#       other zones keep their workflow costs.
+#     - Default targets 33 / 12 / 20%, matching 07 and the paper.
+#     - Shared scope data cache: each scope's planning units, boundary matrix
+#       and clipped overlays are loaded once per R process and shared by all
+#       sessions (previously one copy per visitor; every new session loaded
+#       national). Keeps the SCOPE_CACHE_MAX most recent scopes, national
+#       always kept.
+#     - Repeated Run clicks while a solve is pending are ignored (they could
+#       queue duplicate solves when the server was briefly busy).
+#     - BLM fixed at 0 (dropdown disabled, with a note) for problems above
+#       MAX_PU_FOR_BLM (140,000) planning units: national, Northern Cape,
+#       Gauteng, Eastern Cape, Mpumalanga, and large custom AOIs. Set from
+#       memory measured on the 15 GB VPS. Also enforced server-side.
+#     - Progress banner with a spinner and elapsed time on the results tab
+#       while a solve runs (the background solve no longer triggers the
+#       map's loading spinner).
+#     - Results map geometry (dissolve/simplify) is built in a separate
+#       background process ('display' compute profile), so drawing a large
+#       result (~20 s for national) no longer freezes the app for others.
+#     - Downloads: shapefile gains pu_id, lock flags and the costs used;
+#       GeoPackage written as layer 'solution' with curated fields (no
+#       per-layer inputs or solver internals); CSV gains target % and the
+#       scenario settings as solved; one set of zone labels throughout.
+#     - Custom AOI coverage check computes the AOI area in the planning
+#       units' equal-area CRS, so lon/lat uploads (e.g. GeoJSON) no longer
+#       need the lwgeom package.
+#     - Side-by-side VPS deployment: if /opt/R/lpt-v5-lib exists it is put
+#       first on the library path (and in R_LIBS, so the mirai daemons
+#       inherit it). It holds prioritizr 9 while the live v4 app keeps
+#       8.0.3. No effect where the folder does not exist.
+#     - A solver process that dies mid-solve (e.g. stopped by the server's
+#       out-of-memory killer) is replaced before the next solve, and the user
+#       gets a plain message instead of mirai's "19 | Connection reset".
+#     - Gurobi node files (GUROBI_NODEFILE_GB): the search tree moves to disk
+#       once it exceeds 0.5 GB, for large provinces with BLM on the VPS.
+#     - Log lines go to standard error when not interactive (Shiny Server
+#       buffers standard output); added a "Solve started" line.
+#     - BLM default 0, choices 0 / 0.001 / 0.003 (08 v3 calibration and the
+#       08b transformed-land check); explainer under the dropdown. 0.005 and
+#       0.01 removed.
+#     - Custom-weight cost rebuild is NA-aware (layers with no data in a
+#       planning unit are left out there), matching 03b v2 and prepare_v2
+#       v2.3, which keep NA in the per-layer columns.
 #   v4 (2026-09):
 #     - Removed the per-scope 0-1 min-max rescaling of custom-weighted zone
 #       costs. Costs now stay on the 0-100 scale, so app solves match 07 and
@@ -74,6 +137,15 @@
 #
 # =============================================================================
 
+# Private package library for the side-by-side VPS deployment (prioritizr 9;
+# the live v4 app needs 8.0.3). R_LIBS passes it to the mirai daemons, which
+# start as separate R processes. Skipped where the folder does not exist.
+LPT_V5_LIB <- "/opt/R/lpt-v5-lib"
+if (dir.exists(LPT_V5_LIB)) {
+  .libPaths(c(LPT_V5_LIB, .libPaths()))
+  Sys.setenv(R_LIBS = LPT_V5_LIB)
+}
+
 library(shiny)
 library(shinydashboard)
 library(leaflet)
@@ -85,11 +157,17 @@ library(shinycssloaders)
 library(shinyjs)
 library(zip)
 library(here)
+library(mirai)
 
 # Gurobi: requires the gurobi R package and a valid licence (see README)
 library(gurobi)
 
 `%||%` <- function(x, y) if (is.null(x)) y else x
+
+# Under Shiny Server, standard output reaches the log file in large buffered
+# chunks, so progress lines appear late or not at all. Send it to standard
+# error (unbuffered) instead. Interactive sessions are left alone.
+if (!interactive()) sink(stderr())
 
 # =============================================================================
 # CONFIGURATION
@@ -110,18 +188,58 @@ if (!dir.exists(APP_DATA_DIR)) {
 ZONE_KEYS  <- c("bio", "refs", "agri")
 ZONE_NAMES <- c("Conservation", "REFS", "Agriculture")
 
-# BLM choices: the values calibrated in 08 / Appendix A. Update after any
-# recalibration.
-BLM_CHOICES <- c("0 (no clustering, fastest)" = 0,
-                 "0.001 (recommended)"        = 0.001,
-                 "0.005"                      = 0.005,
-                 "0.01"                       = 0.01)
-BLM_DEFAULT <- 0.001
+# BLM choices: from the 08 v3 calibration and the 08b transformed-land check
+# (Oct 2026). Default 0: the cost surfaces already give coherent zones
+# (clumping index vs random 0.16-0.42), it solves in seconds, fits in memory
+# for every scope and does not hold the single Gurobi licence for minutes.
+# 0.001 keeps 88-97% of unlocked PUs in the same zone for < 0.3% extra cost
+# and 10-50% less boundary; 0.003 roughly doubles the transformed land it
+# pulls into Conservation. 0.01 dropped (Agriculture area inflates; Gauteng
+# Conservation +1.6 pp transformed). Update after any recalibration.
+BLM_CHOICES <- c("0 (default, fastest)"           = 0,
+                 "0.001 (more compact, slower)"   = 0.001,
+                 "0.003 (most compact, slower)"   = 0.003)
+BLM_DEFAULT <- 0
 
-# Gurobi settings, as in 07
+# Boundary penalties make the model far larger (extra variables and
+# constraints for every pair of neighbouring PUs in every zone), so BLM is
+# fixed at 0 above this size. Measured on the VPS (15 GB RAM, Oct 2026):
+# Northern Cape (188,484 PUs) with BLM 0.001 needed ~14 GB beyond the
+# baseline and filled RAM and swap (killed once, finished once with ~80 MB
+# to spare); North West (106,465 PUs) needed ~1.3 GB. National (246,102)
+# ran out of memory on a 32 GB laptop. At 140,000: BLM available for KZN,
+# NW, Limpopo, Free State and Western Cape; BLM 0 only for Mpumalanga,
+# Eastern Cape, Gauteng, Northern Cape and national. Raise it if the server
+# gets more RAM.
+MAX_PU_FOR_BLM <- 140000
+
+# Gurobi settings, as in 07 (gap and time limit)
 GUROBI_GAP       <- 0.05   # 5% optimality gap
 GUROBI_TIMELIMIT <- 1800   # 30 minutes max per solve
-GUROBI_THREADS   <- 8
+# Gurobi moves its branch-and-bound node tree to disk once the tree uses more
+# than this many GB (Gurobi NodefileStart). Keeps long solves on large
+# provinces (e.g. Northern Cape with BLM) within the server's RAM; node files
+# are written to the app's working directory and removed after the solve.
+GUROBI_NODEFILE_GB <- 0.5
+
+# Background solves. Each solve runs in a separate R process (a mirai
+# daemon), so one user's solve never freezes the app for anyone else.
+# MAX_CONCURRENT_SOLVES caps simultaneous Gurobi runs; further requests
+# queue until a solver is free. Set it from the server's cores and RAM and
+# the Gurobi WLS licence's session limit. Gurobi threads per solve are the
+# cores shared between the concurrent solves, keeping one core free for the
+# app itself, map drawing and the server's other apps.
+# Default 1: each solve gets (almost) all cores, so solves are faster and
+# peak memory is lower (large provinces with BLM need several GB); the cost
+# is that users queue for longer when someone else is solving.
+MAX_CONCURRENT_SOLVES <- 1
+.n_cores <- parallel::detectCores()
+if (is.na(.n_cores)) .n_cores <- 2L
+GUROBI_THREADS <- max(1L, as.integer((.n_cores - 1L) %/% MAX_CONCURRENT_SOLVES))
+# Capped at 8: Northern Cape (188k PUs, BLM 0.001) took 11.0 min with 10
+# threads and 11.3 min with 19, so extra threads only take CPU from the
+# server's other apps
+GUROBI_THREADS <- min(GUROBI_THREADS, 8L)
 
 cat("Loading RSA Landscape Planning Tool...\n")
 
@@ -211,8 +329,9 @@ load_component_metadata <- function(scope_id) {
 
 # Zone costs on the 0-100 scale. With custom = FALSE, the workflow costs
 # (cost_bio / cost_refs / cost_agri) are returned unchanged. With custom =
-# TRUE, each zone cost is the weighted mean of its per-layer columns; a zone
-# whose weights are all zero keeps its workflow cost. No rescaling.
+# TRUE, a zone whose layer weights differ from the defaults is rebuilt as the
+# weighted mean of its per-layer columns; zones with default weights (or all
+# weights zero) keep their workflow cost. No rescaling.
 build_zone_costs <- function(pu_tbl, meta = NULL, weights = NULL, custom = FALSE) {
   out <- lapply(ZONE_KEYS, function(z) pu_tbl[[paste0("cost_", z)]])
   names(out) <- ZONE_KEYS
@@ -227,24 +346,165 @@ build_zone_costs <- function(pu_tbl, meta = NULL, weights = NULL, custom = FALSE
       cat(sprintf("[WARN] %s: %d layer column(s) missing from planning units, skipped: %s\n",
                   z, sum(!present), paste(m$field_name[!present], collapse = ", ")))
     }
+    # Only rebuild a zone whose weights were actually changed; other zones
+    # keep the workflow cost, so editing one zone's layers cannot shift the
+    # others through the small rebuild-vs-stored difference.
+    if (isTRUE(all(abs(w - m$default_weight) < 1e-9))) next
+    cat(sprintf("  Rebuilding %s cost from custom layer weights\n", z))
     use <- present & !is.na(w) & w > 0
     if (!any(use)) {
       cat(sprintf("[WARN] %s: all layer weights zero, using workflow cost\n", z))
       next
     }
+    # NA-aware weighted mean, as 03b: a layer with no data in a planning
+    # unit is left out there and its weight goes to the layers that have
+    # data (prepare_v2 v2.3 keeps NA instead of filling with the layer mean)
     vals <- as.matrix(pu_tbl[, m$field_name[use], drop = FALSE])
-    out[[z]] <- as.vector(vals %*% w[use]) / sum(w[use])
+    has  <- !is.na(vals)
+    vals[!has] <- 0
+    num  <- as.vector(vals %*% w[use])
+    den  <- as.vector(has %*% w[use])
+    rebuilt <- num / den
+    # No data in any used layer (should not happen): keep the workflow cost
+    gap <- !is.finite(rebuilt)
+    if (any(gap)) rebuilt[gap] <- pu_tbl[[paste0("cost_", z)]][gap]
+    out[[z]] <- rebuilt
   }
   out
 }
 
-# Zone multipliers from the three zone weight sliders, normalised to a mean
-# of 1 so equal weights leave costs (and the BLM balance) unchanged.
-zone_multipliers <- function(w) {
-  w <- as.numeric(w)
-  if (sum(w) <= 0) return(NULL)
-  setNames(w / mean(w), ZONE_KEYS)
+# Background solver. Runs inside a mirai daemon: builds the prioritizr
+# problem from plain R objects (no external pointers cross processes),
+# solves it and returns only the three solution columns and the solve time.
+solve_in_background <- function(args) {
+  suppressPackageStartupMessages({
+    library(prioritizr)
+    library(gurobi)
+    library(Matrix)
+  })
+  p <- problem(
+    x = args$pu_tbl,
+    features = zones("feat_z1", "feat_z2", "feat_z3", zone_names = args$zone_names),
+    cost_column = c("weighted_cost_bio", "weighted_cost_refs", "weighted_cost_agri")
+  )
+  p <- add_min_set_objective(p)
+  p <- add_absolute_targets(p, args$targets)
+  p <- add_binary_decisions(p)
+  if (any(args$lock_mat)) p <- add_locked_in_constraints(p, args$lock_mat)
+  if (args$blm > 0 && !is.null(args$bm)) {
+    p <- add_boundary_penalties(p, penalty = args$blm, data = args$bm)
+  }
+  solver_args <- list(p, gap = args$gap, time_limit = args$time_limit,
+                      threads = args$threads, verbose = FALSE)
+  # node_file_start is only passed if this prioritizr version supports it
+  if ("node_file_start" %in% names(formals(add_gurobi_solver)))
+    solver_args$node_file_start <- args$node_file_gb
+  p <- do.call(add_gurobi_solver, solver_args)
+  t0  <- Sys.time()
+  # force = TRUE: prioritizr 9's presolve check fails on a single-feature
+  # problem, which is by design here (one area feature per zone)
+  sol <- solve(p, force = TRUE)
+  cols <- paste0("solution_1_", args$zone_names)
+  list(solution   = as.data.frame(sol)[, cols],
+       solve_time = as.numeric(difftime(Sys.time(), t0, units = "mins")))
 }
+# The function uses only its argument and the packages it loads. Detach it
+# from the app's environment so that environment (scope tables, display
+# layers) is not serialised and sent to the solver process with every solve.
+environment(solve_in_background) <- globalenv()
+
+# Display geometry for the results map (runs in a background process): large
+# solutions are dissolved by zone and simplified, smaller ones simplified per
+# PU. Done off the main process so drawing a big result (~20 s for national)
+# does not freeze the app for other users.
+build_display_geometry <- function(sol) {
+  suppressPackageStartupMessages({
+    library(sf)
+    library(dplyr)
+  })
+  sf::sf_use_s2(FALSE)
+  n_pus <- nrow(sol)
+  if (n_pus > 50000) {
+    # National scale: dissolve by zone first, then simplify the dissolved result
+    # Far faster than simplifying 100k individual PUs
+    cat('Large solve detected (', n_pus, 'PUs) - dissolving by zone for display...\n')
+    map_geom <- st_transform(sol, 3857)
+    map_geom <- map_geom |>
+      dplyr::group_by(zone_assignment) |>
+      dplyr::summarise(Area_km2 = sum(Area_km2, na.rm = TRUE), .groups = 'drop')
+    map_geom <- st_simplify(map_geom, dTolerance = 500, preserveTopology = TRUE)
+    map_geom <- st_make_valid(map_geom)
+    
+    # Diagnostic
+    geom_types <- st_geometry_type(map_geom)
+    cat("Geometry types after dissolve:", paste(geom_types, collapse=", "), "\n")
+    # Force all geometries to MULTIPOLYGON, handling any GEOMETRYCOLLECTION
+    map_geom <- st_transform(map_geom, 4326)
+    geom_fixed <- lapply(st_geometry(map_geom), function(g) {
+      g <- st_make_valid(st_sfc(g, crs = 4326))[[1]]
+      type <- st_geometry_type(st_sfc(g))
+      if (type == "GEOMETRYCOLLECTION") {
+        parts <- st_collection_extract(st_sfc(g, crs = 4326), "POLYGON")
+        if (length(parts) > 0) st_cast(parts, "MULTIPOLYGON")[[1]]
+        else st_geometrycollection()
+      } else {
+        st_cast(st_sfc(g), "MULTIPOLYGON")[[1]]
+      }
+    })
+    st_geometry(map_geom) <- st_sfc(geom_fixed, crs = 4326)
+    cat('Zone dissolve complete:', nrow(map_geom), 'zone polygons\n')
+  } else {
+    # Provincial scale: simplify individual PUs
+    map_geom <- st_transform(sol, 3857)
+    map_geom <- st_simplify(map_geom, dTolerance = 50, preserveTopology = TRUE)
+    map_geom <- st_make_valid(map_geom)
+    map_geom <- st_transform(map_geom, 4326)
+  }
+  
+  map_geom
+}
+environment(build_display_geometry) <- globalenv()
+
+# Start the solver processes (reset first, so re-sourcing the app in the same
+# R session does not stack daemons). They end with the app's R process.
+mirai::daemons(0)
+mirai::daemons(MAX_CONCURRENT_SOLVES)
+# Separate process for map drawing, so a user's map never queues behind
+# other users' (possibly long) solves
+mirai::daemons(0, .compute = "display")
+mirai::daemons(1, .compute = "display")
+cat(sprintf("Background solvers: %d (Gurobi threads each: %d)\n",
+            MAX_CONCURRENT_SOLVES, GUROBI_THREADS))
+
+# Replace a background process that has died, e.g. one stopped by the
+# server's out-of-memory killer during a very large solve. mirai does not
+# replace a lost daemon by itself, so without this every later solve (or map)
+# would queue forever. Only acts when NO process of the profile is connected,
+# so it can never start extra solvers (which would break the WLS session cap).
+ensure_daemons <- function(n, compute = "default") {
+  have <- tryCatch(mirai::status(.compute = compute)$connections,
+                   error = function(e) NA_integer_)
+  if (!isTRUE(have == 0)) return(invisible(FALSE))
+  cat(sprintf("[%s] No %s process connected: starting %d\n",
+              format(Sys.time(), "%H:%M:%S"), compute, n))
+  tryCatch(mirai::launch_local(n, .compute = compute),
+           error = function(e) {
+             mirai::daemons(0, .compute = compute)
+             mirai::daemons(n, .compute = compute)
+           })
+  invisible(TRUE)
+}
+
+# User-facing text for a worker that died mid-task (mirai error 19)
+worker_lost <- function(msg) grepl("Connection reset", msg, fixed = TRUE)
+MSG_SOLVER_LOST <- paste(
+  "The solver stopped unexpectedly, most likely because this problem needed",
+  "more memory than the server has. Try BLM 0 (no clustering) or a smaller",
+  "area of interest.")
+
+# Zone labels used in all downloads (zone_assignment 0-3)
+ZONE_LABELS_OUT <- c("Available", "Conservation", "Renewable Energy", "Agriculture")
+zone_label_of <- function(z) ZONE_LABELS_OUT[match(z, 0:3)]
 
 # Combined lock matrix, one column per zone, as in 07 / 08. 06b guarantees
 # each PU is locked into at most one zone. Columns are all FALSE for lock
@@ -287,6 +547,124 @@ locked_layers <- list(
   refs = .load_locked(file.path(DISPLAY_DIR, "refs_facilities_display.gpkg"),   "REFS Facilities"),
   agri = .load_locked(file.path(DISPLAY_DIR, "agriculture_zones_display.gpkg"), "Agriculture Zones")
 )
+
+# =============================================================================
+# SHARED SCOPE DATA CACHE
+# =============================================================================
+# Planning units, boundary matrix and clipped lock overlays are read-only, so
+# each scope is read from disk once per R process and shared by all sessions,
+# rather than copied per visitor (on Shiny Server every visitor shares one R
+# process). Only the SCOPE_CACHE_MAX most recently used scopes are kept, with
+# national always kept, to cap memory.
+
+SCOPE_CACHE_MAX <- 4
+.scope_cache <- new.env()
+.scope_cache$items <- list()
+.scope_cache$order <- character(0)
+
+read_scope_data <- function(scope_config) {
+  cat("  Reading", scope_config$id, "from disk\n")
+  
+  # Load planning units
+  if (!file.exists(scope_config$data_path)) {
+    stop("Planning units not found (run scripts/app_prep/prepare_v2_planning_units.R): ",
+         scope_config$data_path)
+  }
+  pu <- st_read(scope_config$data_path, quiet = TRUE)
+  cat("  [OK] Loaded", nrow(pu), "planning units\n")
+
+  # Calculate Area_km2 if it doesn't exist
+  if (!"Area_km2" %in% colnames(pu)) {
+    cat("  Calculating Area_km2 from geometry...\n")
+    pu$Area_km2 <- as.numeric(st_area(pu)) / 1e6  # m2 to km2
+  }
+
+  # Precomputed boundary matrix (06c); must match the planning units
+  boundary_matrix <- NULL
+  if (!is.null(scope_config$boundary_path) && file.exists(scope_config$boundary_path)) {
+    boundary_matrix <- readRDS(scope_config$boundary_path)
+    if (nrow(boundary_matrix) != nrow(pu)) {
+      cat(sprintf("  [WARN] Boundary matrix has %d rows but there are %d PUs; ignoring it (re-run 06c and prepare_v2_planning_units.R)\n",
+                  nrow(boundary_matrix), nrow(pu)))
+      boundary_matrix <- NULL
+    } else {
+      cat("  [OK] Loaded precomputed boundary matrix\n")
+    }
+  } else {
+    cat("  [WARN] No precomputed boundary matrix; it will be computed at solve time if BLM > 0\n")
+  }
+
+  locked_display <- list(pa = NULL, refs = NULL, agri = NULL)
+  # Clip locked layers to scope boundary - skip for national (already full extent)
+  if (scope_config$id != 'national' &&
+      !is.null(scope_config$boundary_spatial_path) &&
+      file.exists(scope_config$boundary_spatial_path)) {
+    scope_boundary <- st_read(scope_config$boundary_spatial_path, quiet = TRUE)
+    scope_boundary <- st_transform(scope_boundary, 4326)
+    scope_union    <- st_union(scope_boundary)
+    # PA/REFS: dissolved boundaries - use st_intersection for exact clip
+    .intersect_to_scope <- function(lyr) {
+      if (is.null(lyr)) return(NULL)
+      tryCatch({
+        lyr <- st_make_valid(lyr)
+        clipped <- st_intersection(lyr, scope_union)
+        if (nrow(clipped) == 0) return(NULL)
+        clipped
+      }, error = function(e) { cat('Clip error:', e$message, '\n'); NULL })
+    }
+    # Agriculture: individual PUs. Bbox crop first (fast), then keep only
+    # PUs that intersect the scope itself (a bbox alone leaks into
+    # neighbouring provinces). Whole hexagons are kept, not cut.
+    .crop_to_scope <- function(lyr) {
+      if (is.null(lyr)) return(NULL)
+      tryCatch({
+        cropped <- st_crop(lyr, scope_union)
+        cropped <- st_filter(cropped, scope_union, .predicate = st_intersects)
+        if (nrow(cropped) == 0) return(NULL)
+        cropped
+      }, error = function(e) { cat('Crop error:', e$message, '\n'); NULL })
+    }
+    locked_display <- list(
+      pa   = .intersect_to_scope(locked_layers$pa),
+      refs = .intersect_to_scope(locked_layers$refs),
+      agri = .crop_to_scope(locked_layers$agri)
+    )
+    cat(sprintf('Locked layers clipped to %s - PA: %d, REFS: %d, Agri: %d\n',
+                scope_config$id,
+                ifelse(is.null(locked_display$pa),   0, nrow(locked_display$pa)),
+                ifelse(is.null(locked_display$refs),  0, nrow(locked_display$refs)),
+                ifelse(is.null(locked_display$agri),  0, nrow(locked_display$agri))
+    ))
+  } else if (scope_config$id == 'national') {
+    # National scope - use full locked layers as-is, no clipping needed
+    locked_display <- locked_layers
+    cat('National scope - using full locked layers\n')
+  }
+
+  list(planning_units = pu, boundary_matrix = boundary_matrix,
+       locked_display = locked_display)
+}
+
+get_scope_data <- function(scope_config) {
+  id  <- scope_config$id
+  hit <- .scope_cache$items[[id]]
+  if (is.null(hit)) {
+    hit <- read_scope_data(scope_config)
+    .scope_cache$items[[id]] <- hit
+  } else {
+    cat("  [CACHE] Using shared data for", id, "\n")
+  }
+  .scope_cache$order <- c(setdiff(.scope_cache$order, id), id)   # most recent last
+  while (length(.scope_cache$items) > SCOPE_CACHE_MAX) {
+    victim <- setdiff(.scope_cache$order, "national")[1]
+    if (is.na(victim)) break
+    .scope_cache$items[[victim]] <- NULL
+    .scope_cache$order <- setdiff(.scope_cache$order, victim)
+    cat("  [CACHE] Released", victim, "\n")
+    invisible(gc())
+  }
+  hit
+}
 
 cat("App initialised\n")
 
@@ -386,15 +764,15 @@ ui <- dashboardPage(
     
     sliderInput("target_conservation",
                 "Conservation (%)",
-                min = 20, max = 50, value = 35, step = 1),
+                min = 20, max = 50, value = 33, step = 1),
     
     sliderInput("target_refs",
                 "Renewable Energy (%)",
-                min = 0, max = 20, value = 10, step = 1),
+                min = 0, max = 20, value = 12, step = 1),
     
     sliderInput("target_agriculture",
                 "Agriculture (%)",
-                min = 0, max = 40, value = 25, step = 1),
+                min = 0, max = 40, value = 20, step = 1),
     
     # Auto-calculated remainder
     div(
@@ -410,6 +788,7 @@ ui <- dashboardPage(
                 "Boundary Length Modifier (Spatial Clustering)",
                 choices = BLM_CHOICES,
                 selected = BLM_DEFAULT),
+    uiOutput("blm_note"),
 
     # Locks existing areas into their zone (combined lock matrix, see server)
     checkboxGroupInput("locked_areas",
@@ -418,33 +797,6 @@ ui <- dashboardPage(
                                    "REFS Facilities" = "refs",
                                    "Agriculture Zones" = "agri"),
                        selected = c("pa", "refs", "agri")),
-    
-    hr(),
-    
-    # Cost Weighting Controls (Basic)
-    h4("Basic Cost Weighting", style = "padding-left: 15px;"),
-    
-    p(style = "padding-left: 15px; font-size: 12px; color: #666;",
-      "Relative weight on each zone's cost. Equal weights (all 1) use the workflow costs unchanged;",
-      "raising one zone's weight gives it first call on the planning units it suits best."),
-
-    sliderInput("zone_weight_bio",
-                "Biodiversity/Conservation",
-                min = 0, max = 2, value = 1, step = 0.1),
-
-    sliderInput("zone_weight_refs",
-                "Renewable Energy",
-                min = 0, max = 2, value = 1, step = 0.1),
-
-    sliderInput("zone_weight_agri",
-                "Agriculture",
-                min = 0, max = 2, value = 1, step = 0.1),
-
-    # Effective (normalised) multipliers
-    div(
-      style = "padding: 8px 15px; margin: 10px; background-color: #F5F5F5; border-radius: 5px;",
-      htmlOutput("weight_total")
-    ),
     
     hr(),
     
@@ -607,6 +959,8 @@ ui <- dashboardPage(
       # Results tab
       tabItem(
         tabName = "results",
+        # Progress banner while a background solve runs (empty otherwise)
+        uiOutput("solve_progress"),
         fluidRow(
           box(
             title = "Optimized Land Allocation",
@@ -678,6 +1032,66 @@ server <- function(input, output, session) {
     locked_display = list(pa = NULL, refs = NULL, agri = NULL)
   )
   
+  # Background solve: one task per session; the work runs in a mirai daemon
+  solve_task <- ExtendedTask$new(function(args) {
+    mirai::mirai(solve_in_background(args),
+                 solve_in_background = solve_in_background, args = args)
+  })
+  pending_solve <- reactiveVal(NULL)   # main-process context of the running solve
+  solve_started <- reactiveVal(NULL)   # time the current solve was submitted
+  map_pending   <- reactiveVal(FALSE)  # display geometry being built
+
+  display_task <- ExtendedTask$new(function(sol) {
+    mirai::mirai(build_display_geometry(sol),
+                 build_display_geometry = build_display_geometry, sol = sol,
+                 .compute = "display")
+  })
+
+  observeEvent(display_task$status(), {
+    st <- display_task$status()
+    if (st %in% c("initial", "running")) return()
+    map_pending(FALSE)
+    tryCatch({
+      results$solution_map <- display_task$result()
+      cat(sprintf("[%s] Results map ready\n", format(Sys.time(), "%H:%M:%S")))
+    }, error = function(e) {
+      if (worker_lost(e$message)) ensure_daemons(1, "display")
+      showNotification(paste0("Drawing the results map failed: ", e$message),
+                       type = "error", duration = NULL)
+    })
+  })
+
+  # Progress banner on the results tab while a solve is pending. Shows the
+  # elapsed time, refreshed every second, so users can see work is under way.
+  output$solve_progress <- renderUI({
+    if (is.null(pending_solve()) && isTRUE(map_pending())) {
+      return(div(
+        style = paste("margin: 0 15px 15px 15px; padding: 14px 18px; border-radius: 5px;",
+                      "background-color: #E8F5E9; border: 2px solid #2E7D32; color: #1B5E20;",
+                      "font-size: 16px;"),
+        icon("spinner", class = "fa-spin", style = "margin-right: 10px;"),
+        tags$strong("Solve complete. Drawing the results map...")
+      ))
+    }
+    t0 <- solve_started()
+    if (is.null(t0) || is.null(pending_solve())) return(NULL)
+    invalidateLater(1000)
+    el <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+    div(
+      style = paste("margin: 0 15px 15px 15px; padding: 14px 18px; border-radius: 5px;",
+                    "background-color: #FFF3E0; border: 2px solid #E65100; color: #BF360C;",
+                    "font-size: 16px;"),
+      icon("spinner", class = "fa-spin", style = "margin-right: 10px;"),
+      tags$strong("Optimising land allocation... "),
+      sprintf("elapsed %d:%02d", as.integer(el %/% 60), as.integer(el %% 60)),
+      tags$div(style = "font-size: 13px; margin-top: 6px; color: #6D4C41;",
+               "Without a BLM a solve takes seconds (national under a minute); with a",
+               " BLM, about 1-2 minutes. Solves run one at a time, so if someone",
+               " else is solving, yours starts when theirs finishes. The map below updates",
+               " when your solve is done; you can leave this tab open and come back.")
+    )
+  })
+
   # Custom AOI upload handler
   custom_aoi_data <- reactiveValues(
     uploaded = FALSE,
@@ -787,7 +1201,7 @@ server <- function(input, output, session) {
       base_path <- available_scopes[[base_scope]]$data_path
       
       showNotification("Loading base planning units...", duration = 5, type = "message")
-      base_pu <- st_read(base_path, quiet = TRUE)
+      base_pu <- get_scope_data(available_scopes[[base_scope]])$planning_units
       
       # CRS HANDLING:
       # Uploaded files from ArcGIS often have missing or ambiguous CRS metadata.
@@ -850,7 +1264,9 @@ server <- function(input, output, session) {
       # AOI COVERAGE CHECK
       # Warn user if a significant portion of their uploaded boundary falls
       # outside the selected base layer extent (e.g. veg type crosses provinces)
-      aoi_area     <- as.numeric(st_area(st_union(boundary_wgs84)))
+      # Area in the PUs' equal-area CRS: st_area() on lon/lat with s2 off
+      # would need the lwgeom package
+      aoi_area     <- as.numeric(st_area(st_union(st_transform(boundary_wgs84, st_crs(base_pu)))))
       clipped_area <- as.numeric(sum(st_area(pu_clipped)))
       coverage_pct <- min((clipped_area / aoi_area) * 100, 100)  # cap at 100%
       
@@ -908,11 +1324,13 @@ server <- function(input, output, session) {
           clipped
         }, error = function(e) { cat('Clip error:', e$message, '\n'); NULL })
       }
-      # Agriculture: individual PUs - bbox crop for speed
+      # Agriculture: individual PUs. Bbox crop first (fast), then keep only
+      # PUs that intersect the AOI itself. Whole hexagons are kept, not cut.
       .crop_to_aoi <- function(lyr) {
         if (is.null(lyr)) return(NULL)
         tryCatch({
           cropped <- st_crop(lyr, aoi_union)
+          cropped <- st_filter(cropped, aoi_union, .predicate = st_intersects)
           if (nrow(cropped) == 0) return(NULL)
           cropped
         }, error = function(e) { cat('Crop error:', e$message, '\n'); NULL })
@@ -1171,23 +1589,41 @@ server <- function(input, output, session) {
     paste0("Available: ", available, "%")
   })
   
-  # Zone weights as applied (normalised to a mean of 1)
-  current_zone_weights <- reactive({
-    c(input$zone_weight_bio, input$zone_weight_refs, input$zone_weight_agri)
+  # BLM is fixed at 0 above MAX_PU_FOR_BLM planning units (see config)
+  n_pu_current <- reactive({
+    if (identical(input$scope, "Custom Area of Interest")) {
+      if (isTRUE(custom_aoi_data$uploaded)) custom_aoi_data$n_pus else 0
+    } else {
+      d <- current_data()
+      if (is.null(d) || isTRUE(d$error)) 0 else nrow(d$planning_units)
+    }
+  })
+  blm_restricted <- reactive(n_pu_current() > MAX_PU_FOR_BLM)
+
+  observeEvent(blm_restricted(), {
+    if (blm_restricted()) {
+      updateSelectInput(session, "blm", selected = 0)
+      shinyjs::disable("blm")
+    } else {
+      shinyjs::enable("blm")
+    }
   })
 
-  output$weight_total <- renderUI({
-    mult <- zone_multipliers(current_zone_weights())
-    if (is.null(mult)) {
-      return(HTML("<strong style='color:#D32F2F;'>At least one zone weight must be above 0</strong>"))
-    }
-    colour <- if (all(abs(mult - 1) < 1e-9)) "#2E7D32" else "#E65100"
-    HTML(paste0(
-      "<strong style='color:", colour, ";'>Cost multipliers applied</strong><br/>",
-      sprintf("Conservation x%.2f | REFS x%.2f | Agriculture x%.2f", mult["bio"], mult["refs"], mult["agri"])
-    ))
+  output$blm_note <- renderUI({
+    explainer <- div(
+      style = "padding: 0 15px 6px 15px; font-size: 12px; color: #555555;",
+      "The default (0) allocates planning units on cost alone; the cost surfaces already produce largely coherent zones. ",
+      "A BLM of 0.001 favours more compact zones with fewer isolated planning units, for a cost increase of under 0.3%. ",
+      "Solves with a BLM take several minutes instead of seconds.")
+    if (!blm_restricted()) return(explainer)
+    tagList(
+      explainer,
+      div(style = "padding: 0 15px 10px 15px; font-size: 12px; color: #E65100;",
+          "A BLM is not available for this area: with boundary penalties the problem needs more memory than the server has. ",
+          "To use one, upload a smaller area of interest (up to ",
+          format(MAX_PU_FOR_BLM, big.mark = ","), " planning units)."))
   })
-  
+
   # Load data when scope changes
   observeEvent(input$scope, {
     
@@ -1203,86 +1639,14 @@ server <- function(input, output, session) {
     
     tryCatch({
       cat("Loading data for:", scope_config$id, "\n")
-      
-      # Load planning units
-      if (!file.exists(scope_config$data_path)) {
-        stop("Planning units not found (run scripts/app_prep/prepare_v2_planning_units.R): ",
-             scope_config$data_path)
-      }
-      pu <- st_read(scope_config$data_path, quiet = TRUE)
-      cat("  [OK] Loaded", nrow(pu), "planning units\n")
-
-      # Calculate Area_km2 if it doesn't exist
-      if (!"Area_km2" %in% colnames(pu)) {
-        cat("  Calculating Area_km2 from geometry...\n")
-        pu$Area_km2 <- as.numeric(st_area(pu)) / 1e6  # m2 to km2
-      }
-
-      # Precomputed boundary matrix (06c); must match the planning units
-      boundary_matrix <- NULL
-      if (!is.null(scope_config$boundary_path) && file.exists(scope_config$boundary_path)) {
-        boundary_matrix <- readRDS(scope_config$boundary_path)
-        if (nrow(boundary_matrix) != nrow(pu)) {
-          cat(sprintf("  [WARN] Boundary matrix has %d rows but there are %d PUs; ignoring it (re-run 06c and prepare_v2_planning_units.R)\n",
-                      nrow(boundary_matrix), nrow(pu)))
-          boundary_matrix <- NULL
-        } else {
-          cat("  [OK] Loaded precomputed boundary matrix\n")
-        }
-      } else {
-        cat("  [WARN] No precomputed boundary matrix; it will be computed at solve time if BLM > 0\n")
-      }
-      
-      # Store data
+      sd <- get_scope_data(scope_config)
       current_data(list(
-        planning_units = pu,
-        boundary_matrix = boundary_matrix,
-        error = FALSE,
-        scope_id = scope_config$id
+        planning_units  = sd$planning_units,
+        boundary_matrix = sd$boundary_matrix,
+        error           = FALSE,
+        scope_id        = scope_config$id
       ))
-      
-      # Clip locked layers to scope boundary - skip for national (already full extent)
-      if (scope_config$id != 'national' &&
-          !is.null(scope_config$boundary_spatial_path) &&
-          file.exists(scope_config$boundary_spatial_path)) {
-        scope_boundary <- st_read(scope_config$boundary_spatial_path, quiet = TRUE)
-        scope_boundary <- st_transform(scope_boundary, 4326)
-        scope_union    <- st_union(scope_boundary)
-        # PA/REFS: dissolved boundaries - use st_intersection for exact clip
-        .intersect_to_scope <- function(lyr) {
-          if (is.null(lyr)) return(NULL)
-          tryCatch({
-            lyr <- st_make_valid(lyr)
-            clipped <- st_intersection(lyr, scope_union)
-            if (nrow(clipped) == 0) return(NULL)
-            clipped
-          }, error = function(e) { cat('Clip error:', e$message, '\n'); NULL })
-        }
-        # Agriculture: individual PUs - use st_crop (bbox) for fast clipping
-        .crop_to_scope <- function(lyr) {
-          if (is.null(lyr)) return(NULL)
-          tryCatch({
-            cropped <- st_crop(lyr, scope_union)
-            if (nrow(cropped) == 0) return(NULL)
-            cropped
-          }, error = function(e) { cat('Crop error:', e$message, '\n'); NULL })
-        }
-        results$locked_display <- list(
-          pa   = .intersect_to_scope(locked_layers$pa),
-          refs = .intersect_to_scope(locked_layers$refs),
-          agri = .crop_to_scope(locked_layers$agri)
-        )
-        cat(sprintf('Locked layers clipped to %s - PA: %d, REFS: %d, Agri: %d\n',
-                    scope_config$id,
-                    ifelse(is.null(results$locked_display$pa),   0, nrow(results$locked_display$pa)),
-                    ifelse(is.null(results$locked_display$refs),  0, nrow(results$locked_display$refs)),
-                    ifelse(is.null(results$locked_display$agri),  0, nrow(results$locked_display$agri))
-        ))
-      } else if (scope_config$id == 'national') {
-        # National scope - use full locked layers as-is, no clipping needed
-        results$locked_display <- locked_layers
-        cat('National scope - using full locked layers\n')
-      }
+      results$locked_display <- sd$locked_display
       
     }, error = function(e) {
       cat("Error loading data:", e$message, "\n")
@@ -1308,7 +1672,7 @@ server <- function(input, output, session) {
     if (is.null(data) || data$error) {
       # No data - show empty map
       leaflet() %>%
-        addProviderTiles("CartoDB.Positron", group = "Street") %>%
+        addProviderTiles("Esri.WorldGrayCanvas", group = "Street") %>%
         addProviderTiles("Esri.WorldImagery", group = "Satellite") %>%
         addProviderTiles("Esri.WorldTopoMap", group = "Topographic") %>%
         addLayersControl(
@@ -1327,7 +1691,7 @@ server <- function(input, output, session) {
       n_pus <- nrow(pu)
       
       leaflet() %>%
-        addProviderTiles("CartoDB.Positron", group = "Street") %>%
+        addProviderTiles("Esri.WorldGrayCanvas", group = "Street") %>%
         addProviderTiles("Esri.WorldImagery", group = "Satellite") %>%
         addProviderTiles("Esri.WorldTopoMap", group = "Topographic") %>%
         addLayersControl(
@@ -1512,7 +1876,16 @@ server <- function(input, output, session) {
   })
   
   observeEvent(input$run_optimization, {
-    
+
+    # One solve per session at a time. The button is disabled while a solve
+    # runs, but clicks made while the server was busy (e.g. loading a scope)
+    # can arrive together; ignore any that come in while a solve is pending.
+    if (!is.null(pending_solve())) {
+      showNotification("A solve is already running for this session. Please wait for it to finish.",
+                       type = "warning", duration = 6)
+      return()
+    }
+
     # Switch to results tab
     runjs('$("a[data-value=\'results\']").tab("show");')
     
@@ -1568,15 +1941,17 @@ server <- function(input, output, session) {
       target_refs         <- input$target_refs / 100
       target_agriculture  <- input$target_agriculture / 100
       blm_value           <- as.numeric(input$blm)
-
-      mult <- zone_multipliers(current_zone_weights())
-      if (is.null(mult)) stop("At least one zone weight must be above 0")
+      if (blm_value > 0 && nrow(pu_fixed) > MAX_PU_FOR_BLM) {
+        cat(sprintf("BLM set to 0: %d planning units exceeds MAX_PU_FOR_BLM (%d)\n",
+                    nrow(pu_fixed), MAX_PU_FOR_BLM))
+        blm_value <- 0
+      }
 
       output$solve_status <- renderText("Calculating costs...")
 
       # --- Zone costs (0-100 scale, no rescaling) ---
       # Default: workflow costs as in 07. Custom layer weights: weighted mean
-      # of the per-layer columns. Zone weights then scale each zone's cost.
+      # of the per-layer columns.
       use_custom <- isTRUE(component_weights$modified)
       cat(if (use_custom) "Applying custom layer weights" else "Using workflow costs",
           "to", nrow(pu_fixed), "planning units\n")
@@ -1587,12 +1962,10 @@ server <- function(input, output, session) {
         weights = component_weights$weights,
         custom  = use_custom
       )
-      pu_fixed$weighted_cost_bio  <- zone_costs$bio  * mult[["bio"]]
-      pu_fixed$weighted_cost_refs <- zone_costs$refs * mult[["refs"]]
-      pu_fixed$weighted_cost_agri <- zone_costs$agri * mult[["agri"]]
+      pu_fixed$weighted_cost_bio  <- zone_costs$bio
+      pu_fixed$weighted_cost_refs <- zone_costs$refs
+      pu_fixed$weighted_cost_agri <- zone_costs$agri
 
-      cat(sprintf("Zone multipliers: bio %.2f | refs %.2f | agri %.2f\n",
-                  mult[["bio"]], mult[["refs"]], mult[["agri"]]))
       for (col in c("weighted_cost_bio", "weighted_cost_refs", "weighted_cost_agri")) {
         cat(sprintf("  %-18s range: %.2f - %.2f\n", col,
                     min(pu_fixed[[col]], na.rm = TRUE), max(pu_fixed[[col]], na.rm = TRUE)))
@@ -1614,29 +1987,16 @@ server <- function(input, output, session) {
       # Geometry is dropped for the solve (faster) and merged back afterwards
       pu_geom    <- st_geometry(pu_fixed)
       pu_no_geom <- st_drop_geometry(pu_fixed)
+      # prioritizr >= 8.1 requires an 'id' column; row order keeps it aligned
+      # with the boundary matrix (pu_id is kept for outputs)
+      pu_no_geom$id <- seq_len(nrow(pu_no_geom))
 
-      output$solve_status <- renderText("Building optimization problem...")
-
-      p <- problem(
-        x = pu_no_geom,
-        features = zones(
-          "feat_z1",
-          "feat_z2",
-          "feat_z3",
-          zone_names = ZONE_NAMES
-        ),
-        cost_column = c("weighted_cost_bio", "weighted_cost_refs", "weighted_cost_agri")
-      ) %>%
-        add_min_set_objective() %>%
-        add_absolute_targets(targets) %>%
-        add_binary_decisions()
-
+      output$solve_status <- renderText("Preparing optimization problem...")
       # Locks: single combined matrix, as in 07 / 08
       lock_mat <- build_lock_matrix(pu_no_geom, input$locked_areas)
       if (any(lock_mat)) {
         cat(sprintf("Locked PUs: Conservation %d | REFS %d | Agriculture %d\n",
                     sum(lock_mat[, 1]), sum(lock_mat[, 2]), sum(lock_mat[, 3])))
-        p <- p %>% add_locked_in_constraints(lock_mat)
       }
 
       # Boundary penalties if BLM > 0
@@ -1661,34 +2021,88 @@ server <- function(input, output, session) {
 
         if (!inherits(bm, "dgCMatrix")) bm <- as(bm, "generalMatrix")
 
-        p <- p %>% add_boundary_penalties(
-          penalty = blm_value,
-          data = bm
-        )
       }
 
-      # Gurobi, with the same settings as 07
-      p <- p %>% add_gurobi_solver(
+      # Hand the solve to a background process. Only the columns the solver
+      # needs are sent; geometry and display work stay here.
+      solver_cols <- c("id", "feat_z1", "feat_z2", "feat_z3",
+                       "weighted_cost_bio", "weighted_cost_refs", "weighted_cost_agri")
+      pending_solve(list(
+        pu_fixed    = pu_fixed,
+        lock_mat    = lock_mat,
+        targets_pct = 100 * c(target_conservation, target_refs, target_agriculture),
+        # Settings as solved (recorded now, so later slider moves do not
+        # change what the downloads report)
+        settings    = list(
+          scope          = if (input$scope == "Custom Area of Interest")
+                             paste0("Custom AOI (base: ", input$aoi_base_layer, ")")
+                           else input$scope,
+          blm            = blm_value,
+          locks          = if (length(input$locked_areas)) paste(input$locked_areas, collapse = ";") else "none",
+          custom_weights = use_custom,
+          run_time       = format(Sys.time(), "%Y-%m-%d %H:%M")
+        )
+      ))
+      output$solve_status <- renderText(paste0(
+        "Running Gurobi optimization...\n",
+        "Planning units: ", format(nrow(pu_no_geom), big.mark = ","), "\n",
+        "If other users are solving, your run may wait briefly for a free solver."))
+      shinyjs::disable("run_optimization")
+      solve_started(Sys.time())
+      ensure_daemons(MAX_CONCURRENT_SOLVES)
+      cat(sprintf("[%s] Solve started: %d PUs, BLM %g\n",
+                  format(Sys.time(), "%H:%M:%S"), nrow(pu_no_geom), blm_value))
+      solve_task$invoke(list(
+        pu_tbl     = pu_no_geom[, solver_cols],
+        targets    = targets,
+        lock_mat   = lock_mat,
+        blm        = blm_value,
+        bm         = if (blm_value > 0) bm else NULL,
+        zone_names = ZONE_NAMES,
         gap        = GUROBI_GAP,
         time_limit = GUROBI_TIMELIMIT,
         threads    = GUROBI_THREADS,
-        verbose    = TRUE
-      )
+        node_file_gb = GUROBI_NODEFILE_GB
+      ))
 
-      output$solve_status <- renderText(
-        paste0("Running Gurobi optimization...\n",
-               "Planning units: ", format(nrow(pu_no_geom), big.mark = ","))
+    }, error = function(e) {
+      # Clear any pending state so the session can run again
+      pending_solve(NULL)
+      solve_started(NULL)
+      shinyjs::enable("run_optimization")
+      output$solve_status <- renderText(paste0("Error: ", e$message))
+      showNotification(
+        paste0("Optimization failed: ", e$message),
+        type = "error",
+        duration = NULL
       )
+    })
+  })
 
-      start_time <- Sys.time()
-      solution <- solve(p)
-      end_time <- Sys.time()
-      solve_time <- as.numeric(difftime(end_time, start_time, units = "mins"))
+  # Background solve finished (or failed): merge the solution back into the
+  # planning units and build stats and display geometry, as before.
+  observeEvent(solve_task$status(), {
+    status <- solve_task$status()
+    if (status %in% c("initial", "running")) return()
+    shinyjs::enable("run_optimization")
+    ctx <- pending_solve()
+    if (is.null(ctx)) return()
+    pending_solve(NULL)
+    solve_started(NULL)
+
+    tryCatch({
+      res        <- solve_task$result()   # re-raises a worker error
+      solve_time <- res$solve_time
+      cat(sprintf("[%s] Solve finished: %d PUs in %.2f min (BLM %g)\n",
+                  format(Sys.time(), "%H:%M:%S"), nrow(ctx$pu_fixed), solve_time,
+                  ctx$settings$blm))
+      lock_mat   <- ctx$lock_mat
 
       output$solve_status <- renderText("Processing results...")
 
-      # Merge geometry back into the solution
-      solution <- st_sf(solution, geometry = pu_geom)
+      # Solution columns back onto the planning units (row order unchanged)
+      solution <- ctx$pu_fixed
+      for (cn in names(res$solution)) solution[[cn]] <- res$solution[[cn]]
 
       # Zone assignment: 0 = Available, 1 = Conservation, 2 = REFS, 3 = Agriculture
       solution$zone_assignment <- 0
@@ -1744,49 +2158,8 @@ server <- function(input, output, session) {
       cat("  Valid geometries:", sum(valid_geoms), "\n")
       cat("  Features after filter:", nrow(solution_clean), "\n")
       
-      # Precompute display geometry - done once here so renderLeaflet is instant
       results$solution <- solution_clean
-      n_pus <- nrow(solution_clean)
-      
-      if (n_pus > 50000) {
-        # National scale: dissolve by zone first, then simplify the dissolved result
-        # Far faster than simplifying 100k individual PUs
-        cat('Large solve detected (', n_pus, 'PUs) - dissolving by zone for display...\n')
-        map_geom <- st_transform(solution_clean, 3857)
-        map_geom <- map_geom |>
-          dplyr::group_by(zone_assignment) |>
-          dplyr::summarise(Area_km2 = sum(Area_km2, na.rm = TRUE), .groups = 'drop')
-        map_geom <- st_simplify(map_geom, dTolerance = 500, preserveTopology = TRUE)
-        map_geom <- st_make_valid(map_geom)
-        
-        # Diagnostic
-        geom_types <- st_geometry_type(map_geom)
-        cat("Geometry types after dissolve:", paste(geom_types, collapse=", "), "\n")
-        # Force all geometries to MULTIPOLYGON, handling any GEOMETRYCOLLECTION
-        map_geom <- st_transform(map_geom, 4326)
-        geom_fixed <- lapply(st_geometry(map_geom), function(g) {
-          g <- st_make_valid(st_sfc(g, crs = 4326))[[1]]
-          type <- st_geometry_type(st_sfc(g))
-          if (type == "GEOMETRYCOLLECTION") {
-            parts <- st_collection_extract(st_sfc(g, crs = 4326), "POLYGON")
-            if (length(parts) > 0) st_cast(parts, "MULTIPOLYGON")[[1]]
-            else st_geometrycollection()
-          } else {
-            st_cast(st_sfc(g), "MULTIPOLYGON")[[1]]
-          }
-        })
-        st_geometry(map_geom) <- st_sfc(geom_fixed, crs = 4326)
-        cat('Zone dissolve complete:', nrow(map_geom), 'zone polygons\n')
-      } else {
-        # Provincial scale: simplify individual PUs
-        map_geom <- st_transform(solution_clean, 3857)
-        map_geom <- st_simplify(map_geom, dTolerance = 50, preserveTopology = TRUE)
-        map_geom <- st_make_valid(map_geom)
-        map_geom <- st_transform(map_geom, 4326)
-      }
-      
-      # Set solution_map LAST: this triggers renderLeaflet, so all data must be ready above
-      results$solution_map <- map_geom
+      results$solution_map <- NULL   # previous map cleared; new one drawn in the background
       results$solve_time <- solve_time
       results$stats <- list(
         n_conservation = n_conservation,
@@ -1802,7 +2175,8 @@ server <- function(input, output, session) {
         pct_agriculture = (area_agriculture / total_area) * 100,
         pct_available = (area_available / total_area) * 100,
         total_area = total_area,
-        target_pct = 100 * c(target_conservation, target_refs, target_agriculture)
+        target_pct = ctx$targets_pct,
+        settings   = ctx$settings
       )
       
       # Update status
@@ -1822,11 +2196,28 @@ server <- function(input, output, session) {
         type = "message",
         duration = 10
       )
+
+      # Draw the map in the background (dissolve/simplify), see display_task
+      map_pending(TRUE)
+      ensure_daemons(1, "display")
+      display_task$invoke(solution_clean[, c("pu_id", "zone_assignment", "Area_km2")])
       
     }, error = function(e) {
-      output$solve_status <- renderText(paste0("Error: ", e$message))
+      # Clear any pending state so the session can run again
+      pending_solve(NULL)
+      solve_started(NULL)
+      shinyjs::enable("run_optimization")
+      msg <- e$message
+      if (worker_lost(msg)) {
+        cat(sprintf("[%s] Solver process lost (%s): %d PUs, BLM %g\n",
+                    format(Sys.time(), "%H:%M:%S"), msg, nrow(ctx$pu_fixed),
+                    ctx$settings$blm))
+        ensure_daemons(MAX_CONCURRENT_SOLVES)
+        msg <- MSG_SOLVER_LOST
+      }
+      output$solve_status <- renderText(paste0("Error: ", msg))
       showNotification(
-        paste0("Optimization failed: ", e$message),
+        paste0("Optimization failed: ", msg),
         type = "error",
         duration = NULL
       )
@@ -1838,7 +2229,7 @@ server <- function(input, output, session) {
     
     if (is.null(results$solution_map)) {
       leaflet() %>%
-        addProviderTiles("CartoDB.Positron", group = "Street") %>%
+        addProviderTiles("Esri.WorldGrayCanvas", group = "Street") %>%
         addProviderTiles("Esri.WorldImagery", group = "Satellite") %>%
         addProviderTiles("Esri.WorldTopoMap", group = "Topographic") %>%
         addLayersControl(
@@ -1860,7 +2251,7 @@ server <- function(input, output, session) {
           cat("ERROR: No valid rows after filtering!\n")
           return(
             leaflet() %>%
-              addProviderTiles("CartoDB.Positron", group = "Street") %>%
+              addProviderTiles("Esri.WorldGrayCanvas", group = "Street") %>%
               addProviderTiles("Esri.WorldImagery", group = "Satellite") %>%
               addProviderTiles("Esri.WorldTopoMap", group = "Topographic") %>%
               addLayersControl(
@@ -1927,7 +2318,7 @@ server <- function(input, output, session) {
         popup_vec <- as.character(display_data$popup_text)
         
         leaflet(display_data) %>%
-          addProviderTiles("CartoDB.Positron", group = "Street") %>%
+          addProviderTiles("Esri.WorldGrayCanvas", group = "Street") %>%
           addProviderTiles("Esri.WorldImagery", group = "Satellite") %>%
           addProviderTiles("Esri.WorldTopoMap", group = "Topographic") %>%
           addPolygons(
@@ -1990,7 +2381,7 @@ server <- function(input, output, session) {
         cat("  Call:", deparse(e$call), "\n")
         # Return empty map on error
         leaflet() %>%
-          addProviderTiles("CartoDB.Positron", group = "Street") %>%
+          addProviderTiles("Esri.WorldGrayCanvas", group = "Street") %>%
           addProviderTiles("Esri.WorldImagery", group = "Satellite") %>%
           addProviderTiles("Esri.WorldTopoMap", group = "Topographic") %>%
           addLayersControl(
@@ -2132,28 +2523,22 @@ server <- function(input, output, session) {
       # --- Ensure valid geometry ---
       solution_shp <- st_make_valid(solution_shp)
       
-      # --- Ensure we have a clean zone code field ---
-      if ("zone_assignment" %in% names(solution_shp)) {
-        solution_shp$zone <- solution_shp$zone_assignment
-      } else if (!"zone" %in% names(solution_shp)) {
-        zc <- grep("zone", names(solution_shp), value = TRUE, ignore.case = TRUE)
-        if (length(zc) > 0) solution_shp$zone <- solution_shp[[zc[1]]]
-      }
-      
-      # --- Add a friendly label for non-GIS users ---
-      solution_shp$zone_lbl <- dplyr::case_when(
-        solution_shp$zone == 0 ~ "Available",
-        solution_shp$zone == 1 ~ "Conservation",
-        solution_shp$zone == 2 ~ "REFS",
-        solution_shp$zone == 3 ~ "Agriculture",
-        TRUE ~ NA_character_
+      # --- Fields (shapefile names max 10 characters) ---
+      # pu_id for joins; zone code and label; area; lock flags; the zone
+      # costs actually used in this solve (custom weights included)
+      solution_shp <- sf::st_sf(
+        pu_id     = solution_shp$pu_id,
+        zone      = solution_shp$zone_assignment,
+        zone_lbl  = zone_label_of(solution_shp$zone_assignment),
+        Area_km2  = solution_shp$Area_km2,
+        lock_pa   = as.integer(solution_shp$locked_pa),
+        lock_refs = as.integer(solution_shp$locked_refs),
+        lock_agri = as.integer(solution_shp$locked_agri),
+        cost_bio  = solution_shp$weighted_cost_bio,
+        cost_refs = solution_shp$weighted_cost_refs,
+        cost_agri = solution_shp$weighted_cost_agri,
+        geometry  = sf::st_geometry(solution_shp)
       )
-      
-      # --- Keep only essential fields ---
-      # Avoids duplicate/truncated name collisions in shapefile 10-char limit
-      essential_cols <- c("zone", "zone_lbl", "Area_km2")
-      keep_cols <- essential_cols[essential_cols %in% names(solution_shp)]
-      solution_shp <- solution_shp[, keep_cols]
       cat("Fields in output shapefile:", paste(names(solution_shp), collapse = ", "), "\n")
       
       shp_path <- file.path(temp_dir, "solution.shp")
@@ -2187,25 +2572,33 @@ server <- function(input, output, session) {
       
       req(results$solution)
       
-      solution_gpkg <- st_make_valid(results$solution)
-      
-      # --- Add a human-readable zone label ---
-      # zone_assignment: 0=Available, 1=Conservation, 2=Renewables/REFS, 3=Agriculture
-      if (!"zone_assignment" %in% names(solution_gpkg) && "zone" %in% names(solution_gpkg)) {
-        solution_gpkg$zone_assignment <- solution_gpkg$zone
-      }
-      
-      solution_gpkg$zone_label <- dplyr::case_when(
-        solution_gpkg$zone_assignment == 0 ~ "Available",
-        solution_gpkg$zone_assignment == 1 ~ "Conservation",
-        solution_gpkg$zone_assignment == 2 ~ "Renewables",   # change to "REFS" if you prefer
-        solution_gpkg$zone_assignment == 3 ~ "Agriculture",
-        TRUE ~ NA_character_
+      s <- st_make_valid(results$solution)
+
+      # Curated fields: identifiers, result, locks, the zone costs used in
+      # this solve and the workflow (default-weight) costs for comparison.
+      # Per-layer input columns and solver internals are left out.
+      solution_gpkg <- sf::st_sf(
+        pu_id           = s$pu_id,
+        province        = if ("province" %in% names(s)) s$province else NA_character_,
+        Area_km2        = s$Area_km2,
+        zone_assignment = s$zone_assignment,
+        zone_label      = zone_label_of(s$zone_assignment),
+        locked_pa       = as.integer(s$locked_pa),
+        locked_refs     = as.integer(s$locked_refs),
+        locked_agri     = as.integer(s$locked_agri),
+        cost_used_bio   = s$weighted_cost_bio,
+        cost_used_refs  = s$weighted_cost_refs,
+        cost_used_agri  = s$weighted_cost_agri,
+        cost_default_bio  = s$cost_bio,
+        cost_default_refs = s$cost_refs,
+        cost_default_agri = s$cost_agri,
+        geometry        = sf::st_geometry(s)
       )
-      
+
       sf::st_write(
         solution_gpkg,
         file,
+        layer = "solution",
         driver = "GPKG",
         delete_dsn = TRUE,
         quiet = TRUE
@@ -2220,8 +2613,9 @@ server <- function(input, output, session) {
     },
     content = function(file) {
       # Create summary dataframe
+      st <- results$stats
       summary_df <- data.frame(
-        Zone = c("Conservation", "REFS", "Agriculture", "Available"),
+        Zone = ZONE_LABELS_OUT[c(2, 3, 4, 1)],
         Planning_Units = c(
           results$stats$n_conservation,
           results$stats$n_refs,
@@ -2239,9 +2633,18 @@ server <- function(input, output, session) {
           results$stats$pct_refs,
           results$stats$pct_agriculture,
           results$stats$pct_available
-        )
+        ),
+        Target_Percent = c(st$target_pct, NA)
       )
-      
+      # Scenario settings as solved, repeated on each row (tidy for re-use)
+      if (!is.null(st$settings)) {
+        summary_df$Scope          <- st$settings$scope
+        summary_df$BLM            <- st$settings$blm
+        summary_df$Locked         <- st$settings$locks
+        summary_df$Custom_weights <- st$settings$custom_weights
+        summary_df$Run_time       <- st$settings$run_time
+      }
+
       write.csv(summary_df, file, row.names = FALSE)
     }
   )

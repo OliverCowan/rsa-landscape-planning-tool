@@ -11,7 +11,7 @@
 #     PRIORITY:  Selection frequency (shuffle portfolio, optional) +
 #                cost-efficiency
 #
-#   Three PNG maps per province:
+#   Three PNG maps per province (optional, MAKE_MAPS):
 #     1. Zone assignment map
 #     2. Selection frequency map (zone-specific colour ramps)
 #     3. Cost-efficiency map (within selected PUs)
@@ -38,10 +38,22 @@
 #
 # DEFAULTS:
 #   Targets (33 / 12 / 20%) are an example scenario only, not recommended
-#   policy targets; in the app, users set their own. BLM = 0.001 is the
-#   value recommended by the calibration in 08 / Appendix A, and is also
-#   user-adjustable in the app. Change SCENARIO_TAG when running other
-#   scenarios so outputs are not overwritten.
+#   policy targets; in the app, users set their own. BLM = 0 is the app
+#   default (Oct 2026): the cost surfaces already produce coherent zones,
+#   and 08 v3 / 08b showed a BLM mainly tidies edges at some cost in
+#   transformed land pulled into Conservation. BLM = 0.001 is the calibrated
+#   option for more compact zones (08 / Appendix A), also selectable in the
+#   app. Change SCENARIO_TAG when running other scenarios so outputs are not
+#   overwritten.
+#
+# CHANGES (Oct 2026):
+#   - Default BLM 0, SCENARIO_TAG "blm0"; all scopes enabled.
+#   - Project root set explicitly (here() only searches upwards).
+#   - Portfolio solve uses force = TRUE (prioritizr 9, as the core solve).
+#   - Solver status and gap recorded; warning if not OPTIMAL.
+#   - Run summary gains status, gap, lock check and target-met flags, and
+#     no longer fails if a zone has no PUs.
+#   - MAKE_MAPS switch; a failed map no longer stops the run.
 #
 # INPUT:
 #   data/planning_units/{province}/pu_{province}.gpkg
@@ -58,10 +70,15 @@
 #
 # REQUIREMENTS:
 #   Gurobi with a valid licence and the gurobi R package (see main README).
+#   The WLS licence allows one session: do not run while the VPS app may be
+#   solving.
 #   R packages: sf, terra, dplyr, readr, prioritizr, ggplot2, patchwork,
 #   ggnewscale, here.
 #
 # =============================================================================
+
+# --- Project root: run from the repository root (here() finds it via .here) ---
+here::i_am("scripts/app_prep/prepare_v2_planning_units.R")
 
 library(sf)
 library(terra)
@@ -75,6 +92,8 @@ library(here)
 
 # Gurobi: requires the gurobi R package and a valid licence (see README)
 library(gurobi)
+
+`%||%` <- function(x, y) if (is.null(x)) y else x
 
 # =============================================================================
 # CONFIGURATION - edit these values to define your scenario
@@ -92,15 +111,15 @@ TARGET_REFS         <- 0.12   # 12%
 TARGET_AGRI         <- 0.20   # 20%
 
 # --- Boundary length modifier ---
-# 0 = no spatial clustering penalty, higher = more compact solutions
-# 0.001 = calibrated default (see 08_blm_elbow_curves.R / Appendix A)
-BLM <- 0.001
+# 0 = no spatial clustering penalty (app default), higher = more compact
+# 0.001 = calibrated option for compact zones (08 / Appendix A)
+BLM <- 0
 
 # --- Scenario tag ---
 # Appended to all output filenames to avoid overwriting previous runs
-# Examples: "blm0", "blm0.01", "blm0.1", "t33_12_20"
+# Examples: "blm0", "blm0.001", "t33_12_20"
 # Set to "" to use default naming (no tag)
-SCENARIO_TAG <- "blm0.001"
+SCENARIO_TAG <- "blm0"
 
 # --- Shuffle portfolio (selection frequency) ---
 # Number of solutions to generate via randomised repeated solves
@@ -122,6 +141,7 @@ LOCK_AGRI <- TRUE   # lock existing Agriculture zones into Agriculture zone
 
 # --- Optional outputs ---
 COMPUTE_FREQUENCY <- FALSE   # set TRUE to compute selection frequency (slow)
+MAKE_MAPS         <- TRUE    # PNG maps (several minutes for national / NC)
 
 # --- Provinces to run ---
 # Comment out provinces you don't want to run
@@ -195,6 +215,7 @@ build_and_solve <- function(pu, bm, targets_abs, blm, label) {
 
   # Drop geometry for optimisation speed
   pu_tbl  <- st_drop_geometry(pu)
+  pu_tbl$id <- seq_len(nrow(pu_tbl))   # prioritizr >= 8.1 requires an 'id' column
   pu_geom <- st_geometry(pu)
 
   p <- problem(
@@ -236,16 +257,24 @@ build_and_solve <- function(pu, bm, targets_abs, blm, label) {
 
   cat(sprintf("  Solving (%s)...\n", label))
   start <- Sys.time()
-  sol   <- solve(p_solve)
+  # force = TRUE: prioritizr 9's presolve check fails on a single-feature
+  # problem, which is by design here (one area feature per zone)
+  sol   <- solve(p_solve, force = TRUE)
   elapsed <- round(as.numeric(difftime(Sys.time(), start, units = "mins")), 2)
-  cat(sprintf("  Solved in %.2f minutes\n", elapsed))
+  status  <- attr(sol, "status") %||% NA_character_
+  gap     <- attr(sol, "gap")    %||% NA_real_
+  cat(sprintf("  Solved in %.2f minutes | status %s | gap %s\n", elapsed,
+              status, if (is.na(gap)) "NA" else sprintf("%.4f", gap)))
+  if (!is.na(status) && status != "OPTIMAL")
+    cat(sprintf("  [WARN] Solver status %s: solution may not be within the %.0f%% gap\n",
+                status, 100 * GUROBI_GAP))
 
   # Reattach geometry
   sol <- st_sf(sol, geometry = pu_geom)
 
   # Return p_no_solver as the base problem for portfolio use
   list(solution = sol, problem = p_no_solver, solve_mins = elapsed,
-       pu_geom = pu_geom, pu_tbl = pu_tbl)
+       status = status, gap = gap, pu_geom = pu_geom, pu_tbl = pu_tbl)
 }
 
 # =============================================================================
@@ -309,7 +338,7 @@ compute_selection_frequency <- function(pu_tbl, pu_geom, targets_abs,
     )
 
   start_t <- Sys.time()
-  port <- tryCatch(solve(p), error = function(e) {
+  port <- tryCatch(solve(p, force = TRUE), error = function(e) {
     cat(sprintf("  [WARN] Portfolio solve failed: %s\n", e$message))
     NULL
   })
@@ -366,11 +395,11 @@ compute_cost_efficiency <- function(sol) {
     zone_col <- c("cost_bio", "cost_refs", "cost_agri")[zone_id]
     mask     <- sol$zone_assignment == zone_id
     if (sum(mask) == 0) next
-  
+
     costs    <- sol[[zone_col]][mask]
     min_c    <- min(costs, na.rm = TRUE)
     max_c    <- max(costs, na.rm = TRUE)
-  
+
     if (max_c == min_c) {
       sol$cost_efficiency[mask] <- 1
     } else {
@@ -399,10 +428,11 @@ map_zone_assignment <- function(sol, prov, out_path) {
     ) +
     labs(
       title    = sprintf("Zone Assignment - %s", toupper(gsub("_", " ", prov))),
-      subtitle = sprintf("Conservation: %.0f%%  |  REFS: %.0f%%  |  Agriculture: %.0f%%",
+      subtitle = sprintf("Targets: Conservation %.0f%%  |  REFS %.0f%%  |  Agriculture %.0f%%  |  BLM %g",
                          TARGET_CONSERVATION * 100,
                          TARGET_REFS * 100,
-                         TARGET_AGRI * 100),
+                         TARGET_AGRI * 100,
+                         BLM),
       caption  = "Endangered Wildlife Trust - 30x30 Conservation Planning"
     ) +
     theme_void(base_size = 11) +
@@ -533,6 +563,12 @@ map_cost_efficiency <- function(sol, prov, out_path) {
   cat(sprintf("  [PNG] Cost efficiency map saved\n"))
 }
 
+# A failed map should not stop the run (the solution is already saved)
+safe_map <- function(expr) {
+  tryCatch(expr, error = function(e)
+    cat(sprintf("  [WARN] Map failed: %s\n", conditionMessage(e))))
+}
+
 # =============================================================================
 # MAIN LOOP
 # =============================================================================
@@ -541,10 +577,14 @@ cat("=============================================================\n")
 cat("  PRIORITIZR - MULTI-ZONE SOLVE\n")
 cat(sprintf("  Targets: Conservation %.0f%% | REFS %.0f%% | Agri %.0f%%\n",
             TARGET_CONSERVATION * 100, TARGET_REFS * 100, TARGET_AGRI * 100))
-cat(sprintf("  BLM: %g | Portfolio: %d solutions\n", BLM, N_SOLUTIONS))
+cat(sprintf("  BLM: %g | Tag: %s | Portfolio: %s\n", BLM,
+            if (nchar(SCENARIO_TAG) > 0) SCENARIO_TAG else "(none)",
+            if (COMPUTE_FREQUENCY) sprintf("%d solutions", N_SOLUTIONS) else "off"))
+cat("  Gurobi WLS: single session. Make sure the VPS app is not solving.\n")
 cat("=============================================================\n\n")
 
 run_summary <- list()
+t_run <- Sys.time()
 
 for (prov in provinces) {
 
@@ -649,6 +689,16 @@ for (prov in provinces) {
                 zone_summary$pct_area[i]))
   }
 
+  # Area and % per zone (0 if a zone has no PUs) and target check
+  zone_val <- function(k, col) {
+    v <- zone_summary[[col]][zone_summary$zone_assignment == k]
+    if (length(v) == 0) 0 else v
+  }
+  met <- sapply(1:3, function(k) zone_val(k, "area_km2") >= targets_abs[1, k] * (1 - 1e-6))
+  cat(sprintf("  Targets met: Conservation %s | REFS %s | Agri %s\n",
+              met[1], met[2], met[3]))
+  if (!all(met)) cat("  [WARN] Not all targets met\n")
+
   # -------------------------------------------------------------------------
   # SAVE CORE OUTPUTS
   # -------------------------------------------------------------------------
@@ -664,11 +714,12 @@ for (prov in provinces) {
   # -------------------------------------------------------------------------
   # MAP 1: ZONE ASSIGNMENT
   # -------------------------------------------------------------------------
-  map_zone_assignment(
-    sol       = st_transform(sol, 4326),
+  sol_wgs <- if (MAKE_MAPS) st_transform(sol, 4326) else NULL
+  if (MAKE_MAPS) safe_map(map_zone_assignment(
+    sol       = sol_wgs,
     prov      = prov,
     out_path  = file.path(prov_out, sprintf("map_01_zone_assignment_%s%s.png", prov, tag))
-  )
+  ))
 
   # -------------------------------------------------------------------------
   # SELECTION FREQUENCY (shuffle portfolio)
@@ -682,54 +733,62 @@ for (prov in provinces) {
       bm          = bm,
       n_solutions = N_SOLUTIONS
     )
-  
+
     if (!is.null(freq_sf)) {
-    
+
       # Save frequency gpkg
       freq_path <- file.path(prov_out, sprintf("selection_frequency_%s%s.gpkg", prov, tag))
       st_write(freq_sf, freq_path, delete_dsn = TRUE, quiet = TRUE)
       cat(sprintf("  [SAVED] Selection frequency gpkg\n"))
-    
+
       # MAP 2: SELECTION FREQUENCY
-      map_selection_frequency(
+      if (MAKE_MAPS) safe_map(map_selection_frequency(
         freq_sf  = st_transform(freq_sf, 4326),
-        sol      = st_transform(sol, 4326),
+        sol      = sol_wgs,
         prov     = prov,
         out_path = file.path(prov_out,
                              sprintf("map_02_selection_frequency_%s%s.png", prov, tag))
-      )
+      ))
     }
-  
+
   } # end COMPUTE_FREQUENCY
 
   # -------------------------------------------------------------------------
   # MAP 3: COST EFFICIENCY
   # -------------------------------------------------------------------------
-  map_cost_efficiency(
-    sol      = st_transform(sol, 4326),
+  if (MAKE_MAPS) safe_map(map_cost_efficiency(
+    sol      = sol_wgs,
     prov     = prov,
     out_path = file.path(prov_out,
                          sprintf("map_03_cost_efficiency_%s%s.png", prov, tag))
-  )
+  ))
 
   # -------------------------------------------------------------------------
   # RUN SUMMARY
   # -------------------------------------------------------------------------
   run_summary[[prov]] <- data.frame(
     province            = prov,
+    blm                 = BLM,
     n_pu                = nrow(pu),
     total_area_km2      = round(total_area, 0),
     solve_mins          = result$solve_mins,
+    status              = result$status,
+    gap                 = result$gap,
     target_cons_km2     = round(targets_abs[1,1], 0),
     target_refs_km2     = round(targets_abs[1,2], 0),
     target_agri_km2     = round(targets_abs[1,3], 0),
-    achieved_cons_pct   = zone_summary$pct_area[zone_summary$zone_assignment == 1],
-    achieved_refs_pct   = zone_summary$pct_area[zone_summary$zone_assignment == 2],
-    achieved_agri_pct   = zone_summary$pct_area[zone_summary$zone_assignment == 3]
+    achieved_cons_pct   = zone_val(1, "pct_area"),
+    achieved_refs_pct   = zone_val(2, "pct_area"),
+    achieved_agri_pct   = zone_val(3, "pct_area"),
+    targets_met         = all(met),
+    lock_bad_pa         = n_bad_pa,
+    lock_bad_refs       = n_bad_refs,
+    lock_bad_agri       = n_bad_agri
   )
 
-  rm(pu, sol, bm, result, freq_sf); gc()
-  cat("\n")
+  rm(pu, sol, sol_wgs, bm, result, freq_sf); gc()
+  cat(sprintf("  Run total so far: %.1f min\n\n",
+              as.numeric(difftime(Sys.time(), t_run, units = "mins"))))
 }
 
 # =============================================================================
@@ -739,7 +798,7 @@ for (prov in provinces) {
 if (length(run_summary) > 0) {
 
   summary_df <- bind_rows(run_summary)
-  summary_path <- file.path(output_dir, sprintf("run_summary%s.csv", 
+  summary_path <- file.path(output_dir, sprintf("run_summary%s.csv",
                                                 if (nchar(SCENARIO_TAG) > 0) sprintf("_%s", SCENARIO_TAG) else ""))
   write_csv(summary_df, summary_path)
 
@@ -747,9 +806,11 @@ if (length(run_summary) > 0) {
   cat("  ALL PROVINCES COMPLETE\n")
   cat("=============================================================\n\n")
 
-  print(summary_df %>%
-          select(province, n_pu, solve_mins,
-                 achieved_cons_pct, achieved_refs_pct, achieved_agri_pct))
+  print(as.data.frame(summary_df %>%
+          select(province, n_pu, solve_mins, status,
+                 achieved_cons_pct, achieved_refs_pct, achieved_agri_pct,
+                 targets_met, lock_bad_pa, lock_bad_refs, lock_bad_agri)),
+        row.names = FALSE)
 
   cat(sprintf("\nRun summary saved to: %s\n", summary_path))
 }

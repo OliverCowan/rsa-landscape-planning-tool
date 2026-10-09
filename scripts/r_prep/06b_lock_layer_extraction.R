@@ -20,7 +20,8 @@
 #   Rather than vector intersection (slow on complex geometries), each locked
 #   layer is rasterized to the SA national template grid as a binary raster
 #   (1 = locked, 0 = not locked, cell assigned by its centre), then
-#   terra::extract() computes the mean cell value per hexagon. Because
+#   exactextractr::exact_extract() computes the area-weighted fractional
+#   coverage per hexagon (v3 - see change log). Because
 #   unlocked cells are 0, this mean is the proportion of the PU covered by the
 #   locked layer. PUs where this proportion >= MIN_OVERLAP (33%) are flagged.
 #
@@ -36,6 +37,11 @@
 #       touches = FALSE, giving a true proportional overlap.
 #       Outputs from 06b onward (07, 08, app planning units) must be
 #       regenerated after this change.
+#
+#   v3: Switched overlap extraction from terra::extract() (centroid-based,
+#       touches = FALSE) to exactextractr::exact_extract() (true area-
+#       weighted fractional coverage). Faster and more accurate; overlap
+#       values and lock counts will differ slightly from the v2 terra run.
 #
 # INPUT:
 #   data/planning_units/{province}/pu_{province}.gpkg   (from 06a)
@@ -53,6 +59,7 @@
 
 library(sf)
 library(terra)
+library(exactextractr)
 library(dplyr)
 library(readr)
 library(here)
@@ -159,21 +166,19 @@ for (prov in provinces) {
 
   # PUs in WGS84 for extraction (rasters are in WGS84)
   pu_wgs <- st_transform(pu, crs(tmpl, proj = FALSE))
-  pu_v   <- vect(pu_wgs)
-
+  
   # ---------------------------------------------------------------------------
   # Extract mean cell value per PU (= proportion of PU area that is locked)
+  # exact_extract() computes true area-weighted fractional coverage per PU,
+  # rather than the centroid-based mean terra::extract() gives. No manual
+  # crop is needed - exact_extract windows each feature internally.
   # ---------------------------------------------------------------------------
   extract_overlap <- function(r, label) {
     cat(sprintf("  Extracting %s overlap...\n", label))
-
-    # Crop raster to province extent first (speeds up extraction)
-    r_crop <- crop(r, ext(pu_v) + 0.1)   # small buffer around extent
-
-    ex <- terra::extract(r_crop, pu_v, fun = "mean", na.rm = TRUE, ID = TRUE)
-    overlap <- ex[, 2]
+    
+    overlap <- exact_extract(r, pu_wgs, fun = "mean", progress = FALSE)
     overlap[is.na(overlap)] <- 0   # PUs outside template coverage = 0
-
+    
     cat(sprintf("  [OK] %s: %d PUs with any overlap, %d flagged (>= %.0f%%)\n",
                 label,
                 sum(overlap > 0),
@@ -181,7 +186,7 @@ for (prov in provinces) {
                 MIN_OVERLAP * 100))
     overlap
   }
-
+  
   ov_pa   <- extract_overlap(r_pa,   "PA")
   ov_refs <- extract_overlap(r_refs, "REFS")
   ov_agri <- extract_overlap(r_agri, "Agri")
@@ -238,7 +243,7 @@ for (prov in provinces) {
     pct_locked     = pct_lock
   )
 
-  rm(pu, pu_wgs, pu_v); gc()
+  rm(pu, pu_wgs); gc()
   cat("\n")
 }
 

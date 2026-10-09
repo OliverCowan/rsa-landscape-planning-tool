@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "RSA Landscape Planning Tool"
+version: "5.0.0"
+authors:
+  - family-names: "Cowan"
+    given-names: "Oliver S."
+    affiliation: "Endangered Wildlife Trust"
+    email: "oliverc@ewt.org"
+repository-code: "https://github.com/OliverCowan/rsa-landscape-planning-tool"
+url: "https://rsa-landscapeplanning.ewt.org"
+abstract: "A three-zone (Conservation, Renewable Energy, Agriculture) spatial prioritisation tool for South Africa, built on prioritizr and Gurobi, with a scripted data preparation and calibration workflow and an R Shiny app."
+keywords:
+  - systematic conservation planning
+  - prioritizr
+  - land-use planning
+  - South Africa

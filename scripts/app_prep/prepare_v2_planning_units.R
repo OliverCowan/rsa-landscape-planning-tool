@@ -4,21 +4,23 @@
 #
 # PURPOSE:
 #   Builds the planning unit files the Shiny app reads. For each scope it
-#   takes the workflow planning units (06a/06b) and adds one column per
+#   takes the workflow planning units (06a/06b/06d) and adds one column per
 #   input layer per zone, so the app can rebuild cost surfaces at runtime
 #   when a user changes individual layer weights.
 #
 # COST SCALE (IMPORTANT):
 #   All costs stay on the 0-100 scale used throughout the workflow.
 #     cost_bio / cost_refs / cost_agri
-#       copied unchanged from the 06a planning units, so the app's default
-#       solve uses exactly the same costs as 07.
+#       copied unchanged from the workflow planning units (06d), so the
+#       app's default solve uses exactly the same costs as 07.
 #     {layer_id}_{zone}
 #       mean reclassified value (0-100) per planning unit, no rescaling.
-#   At runtime, the app computes a custom cost as the plain weighted mean
-#   of these per-layer columns. Because averaging is linear, a custom solve
-#   with the default weights reproduces the default costs (checked by
-#   validate_province()).
+#       NA where the layer has no data in that planning unit (v2.3).
+#   At runtime, the app computes a custom cost as the NA-aware weighted mean
+#   of these per-layer columns (layers with no data in a planning unit are
+#   left out there), the same rule 03b v2 applies per raster cell. A custom
+#   solve with the default weights therefore closely reproduces the default
+#   costs (checked by validate_province()).
 #
 # CHANGE LOG:
 #   v2: Removed per-province min-max stretching of each layer and of each
@@ -33,8 +35,23 @@
 #       only from data/app. Replaces the separate data/provinces/.../
 #       precomputed and boundary files the app previously read.
 #
+#   v2.2: Per-layer columns extracted with exactextractr::exact_extract()
+#       (area-weighted mean, one pass per zone stack) instead of
+#       terra::extract(). ~6x faster per layer and memory-bounded; on KZN
+#       r = 0.9996 vs terra, median abs diff 0 (0-100 scale).
+#
+#   v2.3 (Oct 2026): Per-layer columns keep NA where a layer has no data in
+#       a planning unit (v2.2 filled them with the layer mean). Needed for
+#       layers with partial coverage, e.g. the Western Cape succulent
+#       richness layers, which only cover the succulent belt: filling gave
+#       the rest of the province the belt's average richness. The app's
+#       custom-weight rebuild (app.R v5) and validate_province() use the
+#       NA-aware weighted mean, matching 03b v2. Per-layer NA shares are
+#       reported. cost_* now come from 06d (area-weighted, NA-aware
+#       composites).
+#
 # INPUT:
-#   data/planning_units/{scope}/pu_{scope}.gpkg          (from 06a + 06b)
+#   data/planning_units/{scope}/pu_{scope}.gpkg          (06a grid, 06b locks, 06d costs)
 #   data/planning_units/{scope}/boundary_matrix_{scope}.rds (from 06c)
 #   data/boundaries/{scope}.shp (national: sa_national.shp)
 #   data/reclassified/{scope}/{zone}/{layer_id}.tif      (from 02)
@@ -47,24 +64,26 @@
 #
 # USAGE:
 #   check_rasters("eastern_cape")        # confirm inputs exist
-#   prepare_province("eastern_cape")     # one scope (includes support files)
+#   prepare_province("eastern_cape", overwrite = TRUE)   # one scope
 #   prepare_support_files("eastern_cape")  # boundary matrix + outline only
 #   validate_province("eastern_cape")    # checks, incl. cost consistency
-#   prepare_all_provinces()              # all scopes (run overnight)
+#   prepare_all_provinces(overwrite = TRUE)   # all scopes (run overnight)
 #
-# RUNTIME: roughly 5-15 minutes per scope.
+# RUNTIME: minutes for small provinces; ~1-5 h for Northern Cape and
+#   national (extraction time grows with scope width).
 #
 # =============================================================================
 
 library(sf)
 library(terra)
+library(exactextractr)
 library(dplyr)
 library(readr)
 library(here)
 
 sf::sf_use_s2(FALSE)
-terra::setGDALconfig("GDAL_NUM_THREADS", "ALL_CPUS")
-terra::terraOptions(threads = 8)
+#terra::setGDALconfig("GDAL_NUM_THREADS", "ALL_CPUS")
+#terra::terraOptions(threads = 8)
 
 # =============================================================================
 # CONFIG
@@ -96,6 +115,18 @@ PROVINCES <- c(
   "western_cape"
 )
 
+# NA-aware weighted mean of per-layer columns (as 03b v2 and app.R v5).
+# m: matrix of layer values (PUs x layers, NA = no data); w: weights.
+na_weighted_mean <- function(m, w) {
+  has <- !is.na(m)
+  m[!has] <- 0
+  num <- as.vector(m %*% w)
+  den <- as.vector(has %*% w)
+  out <- num / den
+  out[!is.finite(out)] <- NA
+  out
+}
+
 # =============================================================================
 # CORE FUNCTION: Process a single scope
 # =============================================================================
@@ -122,7 +153,7 @@ prepare_province <- function(province, overwrite = FALSE) {
   }
   weights <- read_csv(weights_path, show_col_types = FALSE)
 
-  # --- Workflow planning units (costs from 06a, locks from 06b) ---
+  # --- Workflow planning units (grid 06a, locks 06b, costs 06d) ---
   pu_path <- file.path(WF_PU_DIR, province, paste0("pu_", province, ".gpkg"))
   if (!file.exists(pu_path)) {
     warning("PU GPKG not found: ", pu_path, " - skipping.")
@@ -137,15 +168,14 @@ prepare_province <- function(province, overwrite = FALSE) {
                 "locked_pa", "locked_refs", "locked_agri")
   missing_cols <- setdiff(required, names(pu))
   if (length(missing_cols) > 0) {
-    stop("Planning units missing columns (re-run 06a/06b): ",
+    stop("Planning units missing columns (re-run 06a/06b/06d): ",
          paste(missing_cols, collapse = ", "))
   }
-
-  pu_vect <- vect(pu)
 
   # --- Extract per-layer, per-zone values (0-100, no rescaling) ---
   layer_cols  <- list()
   missing_log <- list()
+  na_log      <- list()
 
   cat("  Extracting per-layer values (one stacked extraction per zone)...\n")
 
@@ -178,31 +208,45 @@ prepare_province <- function(province, overwrite = FALSE) {
       next
     }
 
-    cat(sprintf("  [%s] Stacking %d rasters and extracting...\n",
+    cat(sprintf("  [%s] Extracting %d rasters (exact_extract, one pass)...\n",
                 toupper(zone), length(valid_paths)))
 
-    stack        <- rast(valid_paths)
+    t0      <- Sys.time()
+    stack   <- rast(valid_paths)
     names(stack) <- valid_ids
-    pu_proj      <- if (!same.crs(pu_vect, stack)) project(pu_vect, crs(stack)) else pu_vect
+    pu_proj <- st_transform(pu, crs(stack))
 
-    extracted <- terra::extract(stack, pu_proj, fun = "mean", na.rm = TRUE, ID = FALSE)
+    # Area-weighted mean per PU; coverage computed once and reused for all
+    # layers. Reads in bounded chunks, so stacking does not blow up memory.
+    extracted <- exact_extract(stack, pu_proj, "mean", progress = FALSE)
+    if (!is.data.frame(extracted)) extracted <- data.frame(extracted)  # 1-layer zone
 
-    for (layer_id in valid_ids) {
-      vals <- extracted[[layer_id]]
-      # PUs with no valid cells (boundary edges): use the layer mean, as the
-      # final fallback in 06a does, rather than 0, which would make edge
-      # PUs look artificially cheap in custom-weight solves
-      vals[is.na(vals)] <- mean(vals, na.rm = TRUE)
-      layer_cols[[paste0(layer_id, "_", zone)]] <- vals
+    for (i in seq_along(valid_ids)) {
+      vals <- extracted[[i]]   # columns are in layer order
+      # v2.3: keep NA (layer has no data in the PU); the app's NA-aware
+      # weighted mean leaves the layer out there, as 03b does per cell
+      vals[is.nan(vals)] <- NA
+      col <- paste0(valid_ids[i], "_", zone)
+      layer_cols[[col]] <- vals
+      na_log[[col]] <- mean(is.na(vals))
     }
 
-    cat(sprintf("  [%s] Done - %d layers extracted\n", toupper(zone), length(valid_ids)))
-    rm(stack, extracted); gc()
+    cat(sprintf("  [%s] Done - %d layers extracted (%.1f min)\n",
+                toupper(zone), length(valid_ids),
+                as.numeric(difftime(Sys.time(), t0, units = "mins"))))
+    rm(stack, extracted, pu_proj); gc()
   }
 
   if (length(missing_log) > 0) {
     cat("\n  WARNING - missing rasters (", length(missing_log), "):\n")
     for (m in missing_log) cat("     ", m$zone, "/", m$layer_id, "\n")
+  }
+
+  na_share <- unlist(na_log)
+  if (any(na_share > 0)) {
+    cat("\n  Layer columns with NA (no data in some PUs; left out of the weighted mean there):\n")
+    for (col in names(na_share)[na_share > 0])
+      cat(sprintf("     %-45s %6.2f%% of PUs\n", col, 100 * na_share[[col]]))
   }
 
   # --- Assemble output: workflow columns + per-layer columns ---
@@ -295,10 +339,10 @@ prepare_all_provinces <- function(overwrite = FALSE) {
 # VALIDATION
 # =============================================================================
 # Includes a consistency check: rebuilding each zone cost from the per-layer
-# columns with the default weights (as the app does for custom weights)
-# should closely match the workflow cost columns. Small differences are
-# expected from NA handling at boundary edges and from averaging at the
-# planning-unit rather than raster level.
+# columns with the default weights (NA-aware, as the app does for custom
+# weights) should closely match the workflow cost columns. Small differences
+# are expected because 03b averages per raster cell and the rebuild averages
+# per planning unit (they differ only where a layer covers part of a PU).
 
 validate_province <- function(province) {
 
@@ -329,7 +373,7 @@ validate_province <- function(province) {
     cat("Boundary mat: [MISSING]\n")
   }
 
-  cat("\nCost consistency (default-weight rebuild vs workflow cost):\n")
+  cat("\nCost consistency (NA-aware default-weight rebuild vs workflow cost):\n")
   for (zone in ZONES) {
     wcol <- paste0(zone, "_weight"); icol <- paste0("include_", zone)
     zw <- weights %>%
@@ -339,13 +383,14 @@ validate_province <- function(province) {
     if (!any(keep)) { cat(sprintf("  %-5s: no layer columns\n", zone)); next }
 
     m       <- as.matrix(st_drop_geometry(pu)[, cols[keep], drop = FALSE])
-    rebuilt <- as.vector(m %*% zw[[wcol]][keep]) / sum(zw[[wcol]][keep])
+    rebuilt <- na_weighted_mean(m, zw[[wcol]][keep])
     target  <- pu[[paste0("cost_", zone)]]
 
-    cat(sprintf("  %-5s: r = %.4f | median abs diff = %.2f | 95th pct abs diff = %.2f (0-100 scale)\n",
+    cat(sprintf("  %-5s: r = %.4f | median abs diff = %.2f | 95th pct abs diff = %.2f | PUs with no layer data: %d\n",
                 zone, cor(rebuilt, target, use = "complete.obs"),
                 median(abs(rebuilt - target), na.rm = TRUE),
-                quantile(abs(rebuilt - target), 0.95, na.rm = TRUE)))
+                quantile(abs(rebuilt - target), 0.95, na.rm = TRUE),
+                sum(is.na(rebuilt))))
   }
 
   na_total <- sum(is.na(pu$cost_bio)) + sum(is.na(pu$cost_refs)) + sum(is.na(pu$cost_agri))
@@ -353,13 +398,28 @@ validate_province <- function(province) {
       else "\nNo NA values in cost columns\n")
 
   layer_cols <- grep("_(bio|refs|agri)$", names(pu), value = TRUE)
-  zero_cols  <- layer_cols[sapply(layer_cols, function(col) all(pu[[col]] == 0, na.rm = TRUE))]
+  layer_cols <- setdiff(layer_cols, c("locked_refs", "locked_agri",
+                                      "cost_bio", "cost_refs", "cost_agri"))
+  layer_df   <- st_drop_geometry(pu)[, layer_cols, drop = FALSE]
+  na_share   <- colMeans(is.na(layer_df))
+  all_na     <- layer_cols[na_share == 1]
+  zero_cols  <- layer_cols[na_share < 1 &
+                             sapply(layer_cols, function(col) all(layer_df[[col]] == 0, na.rm = TRUE))]
+  part_na    <- layer_cols[na_share > 0 & na_share < 1]
+
+  if (length(all_na) > 0) {
+    cat("WARNING: layer columns with no data at all (check extraction):\n")
+    for (z in all_na) cat("    ", z, "\n")
+  }
   if (length(zero_cols) > 0) {
     cat("WARNING: all-zero layer columns (check extraction):\n")
     for (z in zero_cols) cat("    ", z, "\n")
-  } else {
-    cat("No all-zero layer columns\n")
   }
+  if (length(part_na) > 0) {
+    cat("Layer columns with partial coverage (NA left out of the weighted mean):\n")
+    for (z in part_na) cat(sprintf("     %-45s %6.2f%% of PUs NA\n", z, 100 * na_share[[z]]))
+  }
+  if (length(all_na) + length(zero_cols) == 0) cat("No all-zero or all-NA layer columns\n")
 }
 
 # =============================================================================
