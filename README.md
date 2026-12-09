@@ -69,8 +69,12 @@ Tracked here: the layer registry (`layer_config_template.csv`), the default weig
 
 ## Documentation
 
-- `docs/technical_reference/`: Technical Reference Document (methods, input layers, BLM calibration)
-- `docs/user_guide/`: User Guide for the app
+- [Technical Reference Document](docs/technical-reference-document-v1.0.pdf) — methodology, data sources, problem formulation and parameterisation
+- [User Guide](docs/user-guide-v1.0.pdf) — step-by-step guide to running scenarios in the online tool
+
+## Licensing
+
+Code in this repository is released under the terms of the LICENSE file. The documentation in `docs/` is released under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 ## Project structure
 
