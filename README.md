@@ -74,7 +74,9 @@ Tracked here: the layer registry (`layer_config_template.csv`), the default weig
 
 ## Licensing
 
-Code in this repository is released under the terms of the LICENSE file. The documentation in `docs/` is released under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Copyright (C) 2023-2026 Endangered Wildlife Trust
+
+Code in this repository is licensed under the [GNU General Public License v3.0](LICENSE). The documentation in `docs/` is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 ## Project structure
 
