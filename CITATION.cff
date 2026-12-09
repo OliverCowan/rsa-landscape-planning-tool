@@ -1,7 +1,10 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: "RSA Landscape Planning Tool"
-version: "5.0.0"
+type: software
+version: "5.0.2"
+doi: 10.5281/zenodo.23261166
+license: GPL-3.0-only
 authors:
   - family-names: "Cowan"
     given-names: "Oliver S."
